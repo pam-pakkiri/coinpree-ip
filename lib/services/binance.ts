@@ -1,7 +1,28 @@
-import { MASignal, getBinanceCoinMapping, calculateEMAArray, detectCrossover, calculateVolatilityScore, fetchBinanceKlines, BINANCE_TO_COINGECKO, findCoinMetadata, fetchTopCoins } from "./coingecko";
+/**
+ * Binance Futures Market — Triple EMA (7 / 25 / 99) Strategy
+ * ─────────────────────────────────────────────────────────────
+ * BUY  : EMA7 > EMA25 > EMA99
+ * SELL : EMA99 > EMA25 > EMA7
+ *
+ * Data source : Binance Futures public API only (fapi.binance.com)
+ * No CoinGecko dependency for price / kline data.
+ * CoinGecko is used only for coin name / image enrichment (best-effort).
+ */
 
+import {
+  MASignal,
+  calculateEMAArray,
+  calculateVolatilityScore,
+  fetchBinanceKlines,
+  BINANCE_TO_COINGECKO,
+  findCoinMetadata,
+  fetchTopCoins,
+} from "./coingecko";
+
+// ─── Binance Futures API base ─────────────────────────────────────────────────
 const BINANCE_FAPI_BASE = "https://fapi.binance.com/fapi/v1";
 
+// ─── Types ────────────────────────────────────────────────────────────────────
 interface BinanceTicker {
   symbol: string;
   lastPrice: string;
@@ -20,356 +41,349 @@ interface BinanceTicker {
   count: number;
 }
 
-// [timestamp, open, high, low, close, volume, ...]
+// Binance kline tuple: [openTime, open, high, low, close, volume, ...]
 type BinanceKline = [
-  number,
-  string,
-  string,
-  string,
-  string,
-  string,
-  number,
-  string,
-  number,
-  string,
-  string,
-  string,
+  number,   // 0 open time
+  string,   // 1 open
+  string,   // 2 high
+  string,   // 3 low
+  string,   // 4 close
+  string,   // 5 volume
+  number,   // 6 close time
+  string,   // 7 quote asset volume
+  number,   // 8 number of trades
+  string,   // 9 taker buy base
+  string,   // 10 taker buy quote
+  string,   // 11 ignore
 ];
 
+// ─── Cache ────────────────────────────────────────────────────────────────────
+const binanceSignalsCache = new Map<
+  string,
+  { data: MASignal[]; timestamp: number }
+>();
+const BINANCE_CACHE_DURATION = 60_000; // 60 s — matches 1-minute scan cycle
+
+// ─── Triple EMA alignment detector ───────────────────────────────────────────
 /**
- * Calculate Exponential Moving Average (EMA)
- * Copied from coingecko.ts to avoid circular deps or refactoring
+ * Checks whether EMA arrays are in the required 7-25-99 or 99-25-7 alignment
+ * at the most recent bar, and finds when the alignment first appeared.
  */
+function detectTripleEMAAlignment(
+  ema7: number[],
+  ema25: number[],
+  ema99: number[],
+  maxLookback: number,
+): { type: "BUY" | "SELL" | null; candlesAgo: number; index: number; isPerfect: boolean } {
+  const len = Math.min(ema7.length, ema25.length, ema99.length);
+  if (len < 100) return { type: null, candlesAgo: -1, index: -1, isPerfect: false };
 
+  const e7 = ema7[len - 1];
+  const e25 = ema25[len - 1];
+  const e99 = ema99[len - 1];
 
-/**
- * Calculate volatility based on price changes
- */
-function calculateVolatility(prices: number[]): number {
-  if (!prices || prices.length < 2) return 0;
+  if (!e7 || !e25 || !e99) return { type: null, candlesAgo: -1, index: -1, isPerfect: false };
 
-  const returns = [];
-  for (let i = 1; i < prices.length; i++) {
-    returns.push((prices[i] - prices[i - 1]) / prices[i - 1]);
-  }
+  // Current state must be fully aligned
+  const isBull = e7 > e25 && e25 > e99;
+  const isBear = e99 > e25 && e25 > e7;
 
-  const mean = returns.reduce((sum, r) => sum + r, 0) / returns.length;
-  const variance =
-    returns.reduce((sum, r) => sum + Math.pow(r - mean, 2), 0) / returns.length;
+  if (!isBull && !isBear) return { type: null, candlesAgo: -1, index: -1, isPerfect: false };
 
-  return Math.sqrt(variance) * 100;
-}
+  const type: "BUY" | "SELL" = isBull ? "BUY" : "SELL";
+  const startFloor = Math.max(len - maxLookback - 1, 99);
 
-// Relative Strength Index (RSI) calculation
-function calculateRSI(prices: number[], period: number = 14): number {
-  if (prices.length < period + 1) return 0;
+  let firstIdx = -1;
+  let isPerfect = false;
 
-  let gains = 0;
-  let losses = 0;
+  // We look backwards to find EXACTLY when the signal triggered.
+  // The trigger we want is EMA7 crossing EMA25 (the Pinch Breakout).
+  for (let i = len - 1; i >= startFloor; i--) {
+    const a7 = ema7[i];
+    const a25 = ema25[i];
+    const a99 = ema99[i];
 
-  // Calculate initial average gain/loss
-  for (let i = 1; i <= period; i++) {
-    const diff = prices[i] - prices[i - 1];
-    if (diff >= 0) gains += diff;
-    else losses -= diff;
-  }
+    const prev7 = ema7[i - 1];
+    const prev25 = ema25[i - 1];
+    const prev99 = ema99[i - 1];
 
-  let avgGain = gains / period;
-  let avgLoss = losses / period;
+    if (!a7 || !a25 || !a99 || !prev7 || !prev25 || !prev99) break;
 
-  // Smooth subsequent values
-  for (let i = period + 1; i < prices.length; i++) {
-    const diff = prices[i] - prices[i - 1];
-    if (diff >= 0) {
-      avgGain = (avgGain * (period - 1) + diff) / period;
-      avgLoss = (avgLoss * (period - 1)) / period;
+    if (type === "BUY") {
+      // Look for the exact candle where 7 crossed ABOVE 25, while 25 is securely ABOVE 99
+      if (a7 > a25 && prev7 <= prev25 && a25 > a99 && prev25 > prev99) {
+        firstIdx = i;
+        isPerfect = true;
+        break;
+      }
     } else {
-      avgGain = (avgGain * (period - 1)) / period;
-      avgLoss = (avgLoss * (period - 1) - diff) / period;
+      // Look for the exact candle where 7 crossed BELOW 25, while 25 is securely BELOW 99
+      if (a7 < a25 && prev7 >= prev25 && a25 < a99 && prev25 < prev99) {
+        firstIdx = i;
+        isPerfect = true;
+        break;
+      }
     }
   }
 
-  if (avgLoss === 0) return 100;
-  const rs = avgGain / avgLoss;
-  return 100 - 100 / (1 + rs);
+  // If we didn't find the exact 7/25 crossover within lookback, it's not a fresh perfect breakout
+  if (firstIdx === -1) {
+    return { type: null, candlesAgo: -1, index: -1, isPerfect: false };
+  }
+
+  const candlesAgo = len - 1 - firstIdx;
+  return { type, candlesAgo, index: firstIdx, isPerfect };
 }
 
-// Cache for Binance signals
-let binanceSignalsCache: {
-  data: MASignal[];
-  timestamp: number;
-  timeframe: string;
-} | null = null;
-const BINANCE_CACHE_DURATION = 30000; // 30 seconds
-
+// ─── Main function ────────────────────────────────────────────────────────────
 export async function getBinanceFuturesSignals(
   timeframe: string = "1h",
 ): Promise<MASignal[]> {
   try {
-    // Check cache
+    // ── Cache check ────────────────────────────────────────────────────────
     const now = Date.now();
-    if (
-      binanceSignalsCache &&
-      binanceSignalsCache.timeframe === timeframe &&
-      (now - binanceSignalsCache.timestamp < BINANCE_CACHE_DURATION)
-    ) {
-      console.log(`⚡ Using cached Binance Futures signals for ${timeframe}`);
-      return binanceSignalsCache.data;
+    const cached = binanceSignalsCache.get(timeframe);
+    if (cached && now - cached.timestamp < BINANCE_CACHE_DURATION) {
+      console.log(`⚡ [BF] Using cached signals for ${timeframe}`);
+      return cached.data;
     }
 
-    // Ensure CoinGecko metadata cache is populated (for names/images)
+    // ── Enrich coin metadata from CoinGecko (name/image only, best-effort) ─
     try {
       await fetchTopCoins();
-    } catch (e) {
-      console.warn("⚠️ Failed to fetch CoinGecko metadata for Binance enrichment:", e);
+    } catch {
+      console.warn("⚠️ [BF] CoinGecko metadata fetch failed — using fallback names");
     }
 
-    // Map timeframe to Binance interval
-    const intervalMap: { [key: string]: string } = {
-      "5m": "5m",
-      "15m": "15m",
-      "30m": "30m",
-      "1h": "1h",
-      "4h": "4h",
-      "1d": "1d",
+    // ── Map timeframe → Binance interval ──────────────────────────────────
+    const intervalMap: Record<string, string> = {
+      "5m": "5m", "15m": "15m", "30m": "30m",
+      "1h": "1h", "4h": "4h", "1d": "1d",
     };
-    const interval = intervalMap[timeframe] || "1h";
+    const interval = intervalMap[timeframe] ?? "1h";
 
-    // 1. Fetch 24h ticker to get volume and list of pairs
-    const tickerRes = await fetch(`${BINANCE_FAPI_BASE}/ticker/24hr`, {
-      next: { revalidate: 60 },
-    });
-    if (!tickerRes.ok) throw new Error("Failed to fetch Binance tickers");
+    // ── Lookback window (candles ≈ 24 h) ──────────────────────────────────
+    let lookback = 288; // 5m × 288 = 24 h
+    if (timeframe === "15m") lookback = 96;
+    if (timeframe === "30m") lookback = 48;
+    if (timeframe === "1h") lookback = 24;
+    if (timeframe === "4h") lookback = 6;
+    if (timeframe === "1d") lookback = 2;
 
+    // ── 1. Fetch 24h ticker — all USDT perps ──────────────────────────────
+    const tickerRes = await fetch(`${BINANCE_FAPI_BASE}/ticker/24hr`, { cache: 'no-store' });
+    if (!tickerRes.ok) throw new Error("Binance ticker fetch failed");
     const tickers: BinanceTicker[] = await tickerRes.json();
 
-    // Filter USDT pairs and sort by volume (quoteVolume is volume in USD approx)
-    // User Requirement: > 10M 24hr trading volume
+    // Filter USDT pairs with > $10M 24h quote volume, take top 100 by volume
     const topPairs = tickers
       .filter(
-        (t) =>
-          t.symbol.endsWith("USDT") && parseFloat(t.quoteVolume) > 10000000,
+        t => t.symbol.endsWith("USDT") && parseFloat(t.quoteVolume) > 10_000_000,
       )
       .sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))
-      .slice(0, 100); // Analyze top 100 pairs with high volume
+      .slice(0, 100);
 
-    const signals: MASignal[] = [];
+    console.log(
+      `🚀 [BF] Scanning ${topPairs.length} Binance Futures pairs (7/25/99) on ${timeframe}...`,
+    );
 
-    // Process pairs in parallel batches for speed
-    const batchSize = 20; // Process 20 pairs at once
+    // ── 2. Process in batches ──────────────────────────────────────────────
+    const BATCH = 20;
     const results: (MASignal | null)[] = [];
 
-    console.log(`🚀 Analyzing ${topPairs.length} Binance Futures pairs in parallel batches...`);
+    for (let i = 0; i < topPairs.length; i += BATCH) {
+      const batch = topPairs.slice(i, i + BATCH);
 
-    for (let i = 0; i < topPairs.length; i += batchSize) {
-      const batch = topPairs.slice(i, i + batchSize);
+      const batchResults = await Promise.all(
+        batch.map(async pair => {
+          try {
+            // Fetch 500 candles from Binance Futures public API
+            const klineRes = await fetch(
+              `${BINANCE_FAPI_BASE}/klines?symbol=${pair.symbol}&interval=${interval}&limit=500`,
+              { cache: 'no-store' }
+            );
+            if (!klineRes.ok) return null;
 
-      const batchPromises = batch.map(async (pair) => {
-        try {
-          // Fetch 500 candles for better EMA convergence
-          // Fetch 500 candles for better EMA convergence
-          const klineRes = await fetch(
-            `${BINANCE_FAPI_BASE}/klines?symbol=${pair.symbol}&interval=${interval}&limit=500`,
-          );
-          if (!klineRes.ok) return null;
+            const klines: BinanceKline[] = await klineRes.json();
+            if (klines.length < 200) return null;
 
-          const klines: BinanceKline[] = await klineRes.json();
-          // Parse closes
-          const closes = klines.map((k) => parseFloat(k[4]));
+            // Extract close prices
+            const closes = klines.map(k => parseFloat(k[4]));
+            const currentPrice = closes[closes.length - 1];
 
-          // Need enough data for 99 EMA + convergence
-          if (closes.length < 200) return null;
+            // ── Calculate EMA 7, 25, 99 ──────────────────────────────────
+            const ema7Arr = calculateEMAArray(closes, 7);
+            const ema25Arr = calculateEMAArray(closes, 25);
+            const ema99Arr = calculateEMAArray(closes, 99);
 
-          const prices = closes;
-          const currentPrice = prices[prices.length - 1];
+            if (ema99Arr.length < 100) return null;
 
-          // Calculate EMA Arrays
-          const ema7Array = calculateEMAArray(prices, 7);
-          const ema99Array = calculateEMAArray(prices, 99);
+            // ── Detect triple alignment ───────────────────────────────────
+            const alignment = detectTripleEMAAlignment(
+              ema7Arr, ema25Arr, ema99Arr, lookback,
+            );
+            if (!alignment.type) return null;
 
-          if (ema7Array.length < 100 || ema99Array.length < 100) return null;
+            // Final EMA values
+            const ema7Val = ema7Arr[ema7Arr.length - 1];
+            const ema25Val = ema25Arr[ema25Arr.length - 1];
+            const ema99Val = ema99Arr[ema99Arr.length - 1];
 
-          // Calculate RSI
-          const rsi = calculateRSI(prices, 14);
+            const isPerfectCrossover = alignment.isPerfect;
 
-          // Determine lookback (24h)
-          let lookback = 288; // Default 5m
-          if (timeframe === "15m") lookback = 96;
-          if (timeframe === "30m") lookback = 48;
-          if (timeframe === "1h") lookback = 24;
-          if (timeframe === "4h") lookback = 6;
-          if (timeframe === "1d") lookback = 2;
+            // USER REQUIREMENT: Filter out any signal that is NOT a perfect crossover
+            if (!isPerfectCrossover) return null;
 
-          // Detect Crossover
-          const crossover = detectCrossover(ema7Array, ema99Array, lookback);
+            // ── Signal name ───────────────────────────────────────────────
+            let signalName = "";
+            const freshText = alignment.candlesAgo === 0 ? "(FRESH!)" : `(${alignment.candlesAgo} bar${alignment.candlesAgo > 1 ? "s" : ""} ago)`;
 
-          // Skip if no crossover found in window
-          if (!crossover.type) return null;
+            if (alignment.type === "BUY") {
+              signalName = isPerfectCrossover
+                ? `🔥 PERFECT Bull Align 7-25-99 ${freshText}`
+                : `🟢 Bull Align 7-25-99 ${freshText}`;
+            } else {
+              signalName = isPerfectCrossover
+                ? `🔥 PERFECT Bear Align 99-25-7 ${freshText}`
+                : `🔴 Bear Align 99-25-7 ${freshText}`;
+            }
 
-          const signalType: "BUY" | "SELL" = crossover.type;
+            // ── Score ─────────────────────────────────────────────────────
+            let score = 50;
+            if (isPerfectCrossover) score += 50; // Massively boost perfect crossovers to 100
 
-          // Construct Signal Name
-          let signalName = "";
-          if (signalType === "BUY") {
-            signalName = crossover.candlesAgo === 0
-              ? "Golden Cross (Fresh)"
-              : `Golden Cross (${crossover.candlesAgo} candle${crossover.candlesAgo > 1 ? "s" : ""} ago)`;
-          } else {
-            signalName = crossover.candlesAgo === 0
-              ? "Death Cross (Fresh)"
-              : `Death Cross (${crossover.candlesAgo} candle${crossover.candlesAgo > 1 ? "s" : ""} ago)`;
+            if (alignment.candlesAgo === 0) score += 30;
+            else if (alignment.candlesAgo === 1) score += 20;
+            else if (alignment.candlesAgo <= 3) score += 10;
+
+            const change24h = parseFloat(pair.priceChangePercent);
+            if (
+              (alignment.type === "BUY" && change24h > 0) ||
+              (alignment.type === "SELL" && change24h < 0)
+            ) score += 10;
+
+            const crossoverStrength = Math.abs(ema7Val - ema99Val) / ema99Val * 100;
+            if (crossoverStrength > 0.5) score += 3;
+            if (crossoverStrength > 1.5) score += 3;
+            if (crossoverStrength > 3.0) score += 4;
+
+            const quoteVol = parseFloat(pair.quoteVolume);
+            if (quoteVol > 100_000_000) score += 3;
+            if (quoteVol > 500_000_000) score += 3;
+            if (quoteVol > 1_000_000_000) score += 4;
+
+            score = Math.min(Math.max(Math.round(score), 0), 100);
+
+            // ── Trade levels ──────────────────────────────────────────────
+            const entryPrice = currentPrice;
+            const stopLoss = alignment.type === "BUY"
+              ? currentPrice * 0.95
+              : currentPrice * 1.05;
+            const takeProfit = alignment.type === "BUY"
+              ? currentPrice * 1.10
+              : currentPrice * 0.90;
+
+            // ── 1h change ─────────────────────────────────────────────────
+            let change1h = 0;
+            if (timeframe === "5m" && closes.length > 12) {
+              change1h = ((currentPrice - closes[closes.length - 13]) / closes[closes.length - 13]) * 100;
+            } else if (timeframe === "15m" && closes.length > 4) {
+              change1h = ((currentPrice - closes[closes.length - 5]) / closes[closes.length - 5]) * 100;
+            } else if (timeframe === "30m" && closes.length > 2) {
+              change1h = ((currentPrice - closes[closes.length - 3]) / closes[closes.length - 3]) * 100;
+            } else if (timeframe === "1h" && closes.length > 1) {
+              change1h = ((currentPrice - closes[closes.length - 2]) / closes[closes.length - 2]) * 100;
+            }
+
+            // ── Volatility score (using Binance daily klines) ─────────────
+            const dailyData = await fetchBinanceKlines(pair.symbol, "1d");
+            const volMetric = calculateVolatilityScore(
+              dailyData, currentPrice, quoteVol, change24h,
+            );
+
+            // ── Crossover timestamp ───────────────────────────────────────
+            const crossoverTimestamp = klines[alignment.index]?.[0] ?? now;
+
+            // ── Coin metadata (CoinGecko enrichment, best-effort) ─────────
+            const rawSymbol = pair.symbol.replace("USDT", "");
+            const hardcoded = BINANCE_TO_COINGECKO[pair.symbol];
+            const dynamic = findCoinMetadata(rawSymbol);
+
+            const finalName =
+              dynamic?.name ??
+              (hardcoded?.id
+                ? hardcoded.id
+                  .split("-")
+                  .map(w => w.charAt(0).toUpperCase() + w.slice(1))
+                  .join(" ")
+                : rawSymbol);
+            const finalImage = dynamic?.image ?? hardcoded?.image ?? "";
+
+            // ── Build signal ──────────────────────────────────────────────
+            return {
+              coinId: pair.symbol,
+              symbol: rawSymbol,
+              name: finalName,
+              image: finalImage,
+              signalType: alignment.type,
+              signalName,
+              timeframe,
+              score,
+              price: currentPrice,
+              currentPrice,
+              change1h,
+              change24h,
+              change7d: 0,
+              volume24h: quoteVol,
+              marketCap: 0,
+              timestamp: now,
+              crossoverTimestamp,
+              candlesAgo: alignment.candlesAgo,
+              entryPrice,
+              stopLoss,
+              takeProfit,
+              volatility: volMetric.score,
+              volatilityTooltip: volMetric.tooltip,
+              formula: `EMA7=${ema7Val.toFixed(4)} | EMA25=${ema25Val.toFixed(4)} | EMA99=${ema99Val.toFixed(4)} | Strategy: 7-25-99 | Binance Futures`,
+              ema7: ema7Val,
+              ema25: ema25Val,
+              ema99: ema99Val,
+              ema7Prev: ema7Arr[ema7Arr.length - 2] ?? 0,
+              ema99Prev: ema99Arr[ema99Arr.length - 2] ?? 0,
+              crossoverStrength,
+            } as MASignal;
+          } catch {
+            return null;
           }
+        }),
+      );
 
-          // Crossover Strength
-          const ema7 = crossover.ema7At;
-          const ema99 = crossover.ema99At;
-          const ema7Prev = crossover.ema7Prev;
-          const ema99Prev = crossover.ema99Prev;
-
-          let crossoverStrength = 0;
-          if (signalType === "BUY") {
-            crossoverStrength = ((ema7 - ema99) / ema99) * 100;
-          } else {
-            crossoverStrength = ((ema99 - ema7) / ema99) * 100;
-          }
-
-          // NO TREND SIGNALS - User requested ONLY fresh crossovers.
-
-
-
-          const volatility = calculateVolatility(prices);
-          // Calculate entry, stop loss, and take profit based on signal type
-          let entryPrice = currentPrice;
-          let stopLoss = 0;
-          let takeProfit = 0;
-          let score = 0;
-          const change24h = parseFloat(pair.priceChangePercent);
-
-          // Base Score
-          score = 50;
-
-          if (signalType === "BUY") {
-            stopLoss = currentPrice * 0.95;
-            takeProfit = currentPrice * 1.1;
-
-            if (signalName.includes("Golden Cross"))
-              score += 30; // Fresh cross is high value
-            else score += 10; // Trend is lower value
-
-            if (rsi > 50 && rsi < 70) score += 10; // Healthy momentum
-
-            score += crossoverStrength * 5;
-            score += change24h;
-          } else if (signalType === "SELL") {
-            stopLoss = currentPrice * 1.05;
-            takeProfit = currentPrice * 0.9;
-
-            if (signalName.includes("Death Cross")) score += 30;
-            else score += 10;
-
-            if (rsi < 50 && rsi > 30) score += 10;
-
-            score += crossoverStrength * 5;
-            score -= change24h;
-          }
-
-          // Cap score
-          score = Math.min(Math.max(Math.round(score), 0), 100);
-
-          // Calculate 1h change
-          let change1h = 0;
-          if (timeframe === "5m" && prices.length > 12) {
-            const oldPrice = prices[prices.length - 13];
-            change1h = ((currentPrice - oldPrice) / oldPrice) * 100;
-          } else if (timeframe === "15m" && prices.length > 4) {
-            const oldPrice = prices[prices.length - 5];
-            change1h = ((currentPrice - oldPrice) / oldPrice) * 100;
-          } else if (timeframe === "30m" && prices.length > 2) {
-            const oldPrice = prices[prices.length - 3];
-            change1h = ((currentPrice - oldPrice) / oldPrice) * 100;
-          } else if (timeframe === "1h" && prices.length > 1) {
-            const oldPrice = prices[prices.length - 2];
-            change1h = ((currentPrice - oldPrice) / oldPrice) * 100;
-          }
-
-          // Calculate accurate crossover timestamp
-          // Use the actual candle timestamp where the crossover occurred
-          const crossoverTimestamp = klines[crossover.index][0];
-
-          const dailyData = await fetchBinanceKlines(pair.symbol, "1d");
-          const volMetric = calculateVolatilityScore(dailyData, currentPrice, parseFloat(pair.quoteVolume), parseFloat(pair.priceChangePercent));
-
-          // Metadata lookup
-          const rawSymbol = pair.symbol.replace("USDT", "");
-          const hardcoded = BINANCE_TO_COINGECKO[pair.symbol];
-          const dynamic = findCoinMetadata(rawSymbol);
-
-          const finalName = dynamic?.name || (hardcoded?.id ? hardcoded.id.split('-').map(w => w.charAt(0).toUpperCase() + w.slice(1)).join(' ') : rawSymbol);
-          const finalImage = dynamic?.image || hardcoded?.image || "";
-
-          return {
-            coinId: pair.symbol,
-            symbol: rawSymbol,
-            name: finalName,
-            image: finalImage,
-            signalType,
-            signalName,
-            timeframe,
-            score,
-            price: currentPrice,
-            currentPrice: currentPrice,
-            change1h: change1h,
-            change24h: parseFloat(pair.priceChangePercent),
-            change7d: 0,
-            volume24h: parseFloat(pair.quoteVolume),
-            marketCap: 0,
-            timestamp: Date.now(),
-            crossoverTimestamp,
-            candlesAgo: crossover.candlesAgo,
-            entryPrice,
-            stopLoss,
-            takeProfit,
-            volatility: volMetric.score,
-            volatilityTooltip: volMetric.tooltip,
-            formula: `EMA7/99 | RSI: ${Math.round(rsi)}`,
-            ema7,
-            ema99,
-            ema7Prev,
-            ema99Prev,
-            crossoverStrength,
-          } as MASignal;
-        } catch (err) {
-          return null;
-        }
-      });
-
-      const batchResults = await Promise.all(batchPromises);
       results.push(...batchResults);
 
-      // Small delay between batches to avoid rate limits
-      if (i + batchSize < topPairs.length) {
-        await new Promise((resolve) => setTimeout(resolve, 50));
+      // Small delay between batches to stay within Binance rate limits
+      if (i + BATCH < topPairs.length) {
+        await new Promise(r => setTimeout(r, 100));
       }
     }
 
-    const validSignals = results.filter((s): s is MASignal => s !== null && s.score >= 60);
+    // ── Filter & sort ──────────────────────────────────────────────────────
+    const validSignals = results.filter(
+      (s): s is MASignal => s !== null && s.score >= 70,
+    );
 
-    // Sort
-    // Sort by Time (Newest First) as requested
+    // Newest alignment first
     validSignals.sort((a, b) => b.crossoverTimestamp - a.crossoverTimestamp);
 
-    console.log(`✅ Found ${validSignals.length} Binance Futures signals (${validSignals.filter(s => s.signalType === 'BUY').length} BUY, ${validSignals.filter(s => s.signalType === 'SELL').length} SELL)`);
+    console.log(
+      `✅ [BF] ${validSignals.length} Binance Futures signals — BUY: ${validSignals.filter(s => s.signalType === "BUY").length} | SELL: ${validSignals.filter(s => s.signalType === "SELL").length}`,
+    );
 
-    // Cache results
-    binanceSignalsCache = {
-      data: validSignals,
-      timestamp: Date.now(),
-      timeframe,
-    };
+    // ── Cache ──────────────────────────────────────────────────────────────
+    binanceSignalsCache.set(timeframe, { data: validSignals, timestamp: now });
 
     return validSignals;
   } catch (error) {
-    console.error("Error fetching Binance Futures signals:", error);
+    console.error("❌ [BF] Error fetching Binance Futures signals:", error);
     return [];
   }
 }

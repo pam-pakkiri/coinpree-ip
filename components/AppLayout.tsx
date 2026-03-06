@@ -9,10 +9,9 @@ import {
   Settings,
   Activity,
   TrendingUp,
-  BarChart3,
+  Target,
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
-import { getMarketSnapshot } from "@/app/actions";
 import { cn } from "@/lib/utils";
 
 import { usePathname } from "next/navigation";
@@ -22,18 +21,10 @@ import Link from "next/link";
 export default function AppLayout({ children }: { children: React.ReactNode }) {
   const { theme, setTheme } = useTheme();
   const [mounted, setMounted] = React.useState(false);
-  const [snapshot, setSnapshot] = React.useState<any>(null);
   const pathname = usePathname();
 
   React.useEffect(() => {
     setMounted(true);
-    const fetchSnapshot = async () => {
-      const data = await getMarketSnapshot();
-      if (data) setSnapshot(data);
-    };
-    fetchSnapshot();
-    const interval = setInterval(fetchSnapshot, 30000); // Update every 30 seconds
-    return () => clearInterval(interval);
   }, []);
 
   return (
@@ -60,30 +51,43 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
         {/* Navigation */}
         <div className="hidden md:flex items-center gap-1 mr-6">
-          <Link href="/exchange-futures">
+          <Link href="/coingecko">
             <Button
-              variant={pathname === "/exchange-futures" ? "secondary" : "ghost"}
+              variant={pathname === "/coingecko" ? "secondary" : "ghost"}
               className={cn(
                 "h-8 text-[12px] font-bold px-3",
-                pathname === "/exchange-futures"
+                pathname === "/coingecko"
                   ? "bg-primary/10 text-primary hover:bg-primary/15"
                   : "text-muted-foreground hover:text-foreground"
               )}
             >
-              Exchange Futures
+              CoinGecko Market
             </Button>
           </Link>
-          <Link href="/futures">
+          <Link href="/binance">
             <Button
-              variant={pathname === "/futures" ? "secondary" : "ghost"}
+              variant={pathname === "/binance" ? "secondary" : "ghost"}
               className={cn(
                 "h-8 text-[12px] font-bold px-3",
-                pathname === "/futures"
+                pathname === "/binance"
                   ? "bg-primary/10 text-primary hover:bg-primary/15"
                   : "text-muted-foreground hover:text-foreground"
               )}
             >
-              Exchange Futures Market
+              Binance Market
+            </Button>
+          </Link>
+          <Link href="/ict">
+            <Button
+              variant={pathname === "/ict" ? "secondary" : "ghost"}
+              className={cn(
+                "h-8 text-[12px] font-bold px-3",
+                pathname === "/ict"
+                  ? "bg-primary/10 text-primary hover:bg-primary/15"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              ICT / SMC
             </Button>
           </Link>
         </div>
@@ -150,18 +154,25 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
 
       {/* Mobile Bottom Navigation */}
       <div className="md:hidden fixed bottom-0 left-0 right-0 h-16 bg-card border-t border-border flex items-center justify-around z-50 px-4 pb-safe">
-        <Link href="/exchange-futures" className="flex flex-col items-center gap-1 w-full h-full justify-center">
-          <div className={cn("p-1.5 rounded-lg transition-colors", pathname === "/exchange-futures" ? "bg-primary/10 text-primary" : "text-muted-foreground")}>
-            <Activity size={20} className={cn(pathname === "/exchange-futures" && "fill-current")} />
+        <Link href="/coingecko" className="flex flex-col items-center gap-1 w-full h-full justify-center">
+          <div className={cn("p-1.5 rounded-lg transition-colors", pathname === "/coingecko" ? "bg-primary/10 text-primary" : "text-muted-foreground")}>
+            <Activity size={20} className={cn(pathname === "/coingecko" && "fill-current")} />
           </div>
-          <span className={cn("text-[10px] font-bold", pathname === "/exchange-futures" ? "text-primary" : "text-muted-foreground")}>Exchange Futures</span>
+          <span className={cn("text-[10px] font-bold", pathname === "/coingecko" ? "text-primary" : "text-muted-foreground")}>CoinGecko Market</span>
         </Link>
 
-        <Link href="/futures" className="flex flex-col items-center gap-1 w-full h-full justify-center">
-          <div className={cn("p-1.5 rounded-lg transition-colors", pathname === "/futures" ? "bg-primary/10 text-primary" : "text-muted-foreground")}>
-            <TrendingUp size={20} className={cn(pathname === "/futures" && "fill-current")} />
+        <Link href="/binance" className="flex flex-col items-center gap-1 w-full h-full justify-center">
+          <div className={cn("p-1.5 rounded-lg transition-colors", pathname === "/binance" ? "bg-primary/10 text-primary" : "text-muted-foreground")}>
+            <TrendingUp size={20} className={cn(pathname === "/binance" && "fill-current")} />
           </div>
-          <span className={cn("text-[10px] font-bold", pathname === "/futures" ? "text-primary" : "text-muted-foreground")}>Futures Market</span>
+          <span className={cn("text-[10px] font-bold", pathname === "/binance" ? "text-primary" : "text-muted-foreground")}>Binance Market</span>
+        </Link>
+
+        <Link href="/ict" className="flex flex-col items-center gap-1 w-full h-full justify-center">
+          <div className={cn("p-1.5 rounded-lg transition-colors", pathname === "/ict" ? "bg-primary/10 text-primary" : "text-muted-foreground")}>
+            <Target size={20} className={cn(pathname === "/ict" && "fill-current")} />
+          </div>
+          <span className={cn("text-[10px] font-bold", pathname === "/ict" ? "text-primary" : "text-muted-foreground")}>ICT / SMC</span>
         </Link>
 
         <Link href="/settings" className="flex flex-col items-center gap-1 w-full h-full justify-center opacity-50 pointer-events-none">
