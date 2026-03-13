@@ -10,6 +10,8 @@ import {
   Activity,
   TrendingUp,
   Target,
+  FlaskConical,
+  Database
 } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { cn } from "@/lib/utils";
@@ -88,6 +90,33 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
               )}
             >
               ICT / SMC
+            </Button>
+          </Link>
+          <Link href="/backtest">
+            <Button
+              variant={pathname === "/backtest" ? "secondary" : "ghost"}
+              className={cn(
+                "h-8 text-[12px] font-bold px-3",
+                pathname === "/backtest"
+                  ? "bg-primary/10 text-primary hover:bg-primary/15"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              Backtest
+            </Button>
+          </Link>
+          <Link href="/history">
+            <Button
+              variant={pathname === "/history" ? "secondary" : "ghost"}
+              className={cn(
+                "h-8 text-[12px] font-bold px-3 ml-2",
+                pathname === "/history"
+                  ? "bg-primary/10 text-primary hover:bg-primary/15"
+                  : "text-muted-foreground hover:text-foreground"
+              )}
+            >
+              <Database size={13} className="mr-1.5" />
+              Signal Database
             </Button>
           </Link>
         </div>
@@ -175,11 +204,18 @@ export default function AppLayout({ children }: { children: React.ReactNode }) {
           <span className={cn("text-[10px] font-bold", pathname === "/ict" ? "text-primary" : "text-muted-foreground")}>ICT / SMC</span>
         </Link>
 
-        <Link href="/settings" className="flex flex-col items-center gap-1 w-full h-full justify-center opacity-50 pointer-events-none">
-          <div className={cn("p-1.5 rounded-lg transition-colors", "text-muted-foreground")}>
-            <Settings size={20} />
+        <Link href="/backtest" className="flex flex-col items-center gap-1 w-full h-full justify-center">
+          <div className={cn("p-1.5 rounded-lg transition-colors", pathname === "/backtest" ? "bg-primary/10 text-primary" : "text-muted-foreground")}>
+            <FlaskConical size={20} />
           </div>
-          <span className={cn("text-[10px] font-bold text-muted-foreground")}>Settings</span>
+          <span className={cn("text-[10px] font-bold", pathname === "/backtest" ? "text-primary" : "text-muted-foreground")}>Backtest</span>
+        </Link>
+        
+        <Link href="/history" className="flex flex-col items-center gap-1 w-full h-full justify-center">
+          <div className={cn("p-1.5 rounded-lg transition-colors", pathname === "/history" ? "bg-primary/10 text-primary" : "text-muted-foreground")}>
+            <Database size={20} />
+          </div>
+          <span className={cn("text-[10px] font-bold", pathname === "/history" ? "text-primary" : "text-muted-foreground")}>Database</span>
         </Link>
       </div>
     </div >

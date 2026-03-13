@@ -10,7 +10,9 @@ export default async function CoingeckoPage() {
       <ExchangeFuturesTerminal
         title="COINGECKO MARKET"
         description="CoinGecko Market · Triple EMA Strategy 7 › 25 › 99"
-        storageKey="coinpree_cg_signals_v5"
+        storageKey="coinpree_cg_signals_v8"
+        exportSource="coingecko"
+        scanInterval={60_000}
         initialData={initialData}
         fetchAction={getCoingeckoSignalsAction}
       />

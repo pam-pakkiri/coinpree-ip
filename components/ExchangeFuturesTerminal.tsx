@@ -10,6 +10,8 @@ import {
     Calculator,
     Trophy,
     HelpCircle,
+    Lock,
+    Download,
 } from "lucide-react";
 import { cn } from "@/lib/utils";
 import {
@@ -29,6 +31,13 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { Skeleton } from "@/components/ui/skeleton";
+import {
+    Dialog,
+    DialogContent,
+    DialogHeader,
+    DialogTitle,
+    DialogTrigger,
+} from "@/components/ui/dialog";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
 
@@ -67,7 +76,8 @@ export interface EFSignalEntry {
 // ─── Storage helpers ──────────────────────────────────────────────────────────
 
 // Default storage key — overridden per page via prop
-const DEFAULT_STORAGE_KEY = "coinpree_ef_signals_v2";
+// v7: crossoverTimestamp now uses candle CLOSE time (confirmed crossover moment)
+const DEFAULT_STORAGE_KEY = "coinpree_ef_signals_v7";
 const MAX_STORED = 2000; // Keep last 2000 entries to avoid localStorage blowup
 
 function loadStoredEntries(key: string): EFSignalEntry[] {
@@ -162,7 +172,8 @@ const EFSignalRow = memo(
 
         useEffect(() => { setMounted(true); }, []);
 
-        const detectedTime = mounted
+        // crossoverTimestamp = exact candle where the EMA alignment was confirmed
+        const signalTime = mounted
             ? new Date(entry.crossoverTimestamp).toLocaleString([], {
                 month: "short",
                 day: "numeric",
@@ -234,7 +245,10 @@ const EFSignalRow = memo(
                             {isBuy ? "BUY" : "SELL"}
                         </Badge>
                         <span className="text-[10px] text-muted-foreground font-mono bg-muted/50 px-1.5 py-0.5 rounded" suppressHydrationWarning>
-                            {detectedTime}
+                            {signalTime}
+                        </span>
+                        <span className="text-[9px] font-bold uppercase tracking-wide text-primary/70 bg-primary/10 px-1.5 py-0.5 rounded">
+                            {entry.timeframe}
                         </span>
                     </div>
                 </TableCell>
@@ -267,9 +281,43 @@ const EFSignalRow = memo(
                         <span className="text-[14px] font-bold text-foreground tabular-nums" suppressHydrationWarning>
                             ${formattedPrice}
                         </span>
-                        <span className="text-[9px] text-muted-foreground font-bold uppercase tracking-wide bg-amber-500/10 text-amber-500 px-1 rounded">
-                            LOCKED
-                        </span>
+                        <TooltipProvider delayDuration={0}>
+                            <Tooltip>
+                                <TooltipTrigger asChild>
+                                    <span className="inline-flex items-center gap-0.5 text-[9px] font-semibold uppercase tracking-widest text-zinc-500 cursor-help select-none">
+                                        <Lock size={8} strokeWidth={2.5} />
+                                        LOCKED
+                                    </span>
+                                </TooltipTrigger>
+                                <TooltipContent side="left" className="bg-popover text-popover-foreground border-border p-3 shadow-xl z-50 max-w-[200px]">
+                                    <p className="text-[11px] font-bold text-zinc-300 mb-1.5 flex items-center gap-1">
+                                        <Lock size={10} /> Price Locked at Crossover
+                                    </p>
+                                    <p className="text-[10px] text-muted-foreground">Crossover candle:</p>
+                                    <p className="text-[11px] font-mono text-foreground" suppressHydrationWarning>
+                                        {mounted ? new Date(entry.crossoverTimestamp).toLocaleString([], {
+                                            month: "short",
+                                            day: "numeric",
+                                            hour: "2-digit",
+                                            minute: "2-digit",
+                                            second: "2-digit",
+                                        }) : "—"}
+                                    </p>
+                                    <p className="text-[10px] text-muted-foreground mt-1.5">Scanner detected:</p>
+                                    <p className="text-[11px] font-mono text-foreground/70" suppressHydrationWarning>
+                                        {mounted ? new Date(entry.detectedAt).toLocaleString([], {
+                                            month: "short",
+                                            day: "numeric",
+                                            hour: "2-digit",
+                                            minute: "2-digit",
+                                        }) : "—"}
+                                    </p>
+                                    <p className="text-[10px] text-muted-foreground/60 mt-1.5">
+                                        Entry price = candle close at crossover.
+                                    </p>
+                                </TooltipContent>
+                            </Tooltip>
+                        </TooltipProvider>
                     </div>
                 </TableCell>
 
@@ -333,9 +381,6 @@ const StatsHeader = ({ entries }: { entries: EFSignalEntry[] }) => {
     const avg = entries.length > 0
         ? Math.round(entries.reduce((s, e) => s + e.score, 0) / entries.length)
         : 0;
-    const top = entries.length > 0
-        ? entries.reduce((a, b) => b.score > a.score ? b : a)
-        : null;
 
     return (
         <div className="grid grid-cols-2 lg:grid-cols-4 gap-4 mb-6">
@@ -384,6 +429,10 @@ interface ExchangeFuturesTerminalProps {
     title?: string;
     description?: string;
     storageKey?: string;
+    /** Source name passed to the CSV export API (e.g. "binance", "coingecko") */
+    exportSource?: string;
+    /** Auto-scan interval in ms (default 30 000 = 30 s) */
+    scanInterval?: number;
     initialData?: Array<{
         coinId: string;
         symbol: string;
@@ -423,6 +472,8 @@ export default function ExchangeFuturesTerminal({
     title = "EXCHANGE FUTURES MARKET",
     description = "CoinGecko · Triple EMA Strategy 7 › 25 › 99",
     storageKey = DEFAULT_STORAGE_KEY,
+    exportSource,
+    scanInterval = 30_000,
     initialData = [],
     fetchAction,
 }: ExchangeFuturesTerminalProps) {
@@ -434,6 +485,12 @@ export default function ExchangeFuturesTerminal({
     const [search, setSearch] = useState("");
     const [currentPage, setCurrentPage] = useState(1);
     const ITEMS_PER_PAGE = 50;
+
+    // Export dialog state
+    const [exportOpen, setExportOpen] = useState(false);
+    const [exportTf, setExportTf] = useState("all");
+    const [exportSignalType, setExportSignalType] = useState("all");
+    const [exportMinScore, setExportMinScore] = useState(70);
 
     // ── Load persisted entries on mount ────────────────────────────────────────
     useEffect(() => {
@@ -458,15 +515,13 @@ export default function ExchangeFuturesTerminal({
     function convertAndMerge(
         rawSignals: NonNullable<ExchangeFuturesTerminalProps["initialData"]>,
         prevEntries: EFSignalEntry[],
-        tf: string,
+        _tf: string,
     ): { entries: EFSignalEntry[]; newCount: number; newEntryIds: string[] } {
         const existingIds = new Set(prevEntries.map(e => e.entryId));
         const freshEntries: EFSignalEntry[] = [];
         const freshIds: string[] = [];
 
         for (const sig of rawSignals) {
-            if (sig.timeframe !== tf) continue; // Only match current timeframe
-
             const eventId = buildEventId(sig.coinId, sig.signalType, sig.timeframe, sig.crossoverTimestamp);
             if (existingIds.has(eventId)) continue; // Already stored — skip
 
@@ -480,8 +535,8 @@ export default function ExchangeFuturesTerminal({
                 signalName: sig.signalName,
                 timeframe: sig.timeframe,
                 score: sig.score,
-                entryPrice: sig.price,        // ← LOCKED, never update
-                detectedAt: Date.now(),        // ← LOCKED detection time
+                entryPrice: sig.price,
+                detectedAt: Date.now(),
                 crossoverTimestamp: sig.crossoverTimestamp,
                 candlesAgo: sig.candlesAgo,
                 stopLoss: sig.stopLoss,
@@ -503,30 +558,85 @@ export default function ExchangeFuturesTerminal({
             freshIds.push(eventId);
         }
 
-        // New entries go on TOP; existing entries stay intact
-        const merged = [...freshEntries, ...prevEntries];
+        // Merge new + old, sort by crossoverTimestamp descending (newest crossover first — stable)
+        const merged = [...freshEntries, ...prevEntries]
+            .sort((a, b) => b.crossoverTimestamp - a.crossoverTimestamp)
+            .slice(0, MAX_STORED);
+
         return { entries: merged, newCount: freshEntries.length, newEntryIds: freshIds };
     }
 
     // ── Fetch & merge function ─────────────────────────────────────────────────
-    const fetchAndMerge = async (isFirstLoad = false) => {
+    const fetchAndMerge = async (isFirstLoad = false, tfOverride?: string) => {
         if (!fetchAction) return;
         try {
             if (isFirstLoad) setLoading(true); else setRefreshing(true);
 
-            const rawData = await fetchAction(timeframe);
+            const activeTf = tfOverride !== undefined ? tfOverride : timeframe;
+
+            // Fetch requested timeframe (action handles "all" by scanning everything)
+            const rawData = await fetchAction(activeTf);
             if (!rawData || !Array.isArray(rawData)) return;
 
             setEntries(prev => {
-                const { entries: merged, newCount, newEntryIds } = convertAndMerge(rawData, prev, timeframe);
+                // Replace entries for the scanned timeframe with fresh scan results only.
+                // This ensures only coins currently in alignment are shown — stale entries
+                // (coins whose EMA alignment has since ended) are removed automatically.
+                const prevSameTfIds = new Set(
+                    prev.filter(e => e.timeframe === activeTf).map(e => e.entryId)
+                );
+                const otherTfEntries = prev.filter(e => e.timeframe !== activeTf);
 
-                if (newCount > 0) {
-                    console.log(`🆕 [EF] ${newCount} new signal entries added`);
-                    // Highlight new entries briefly
-                    const highlight = new Set(newEntryIds);
+                // Convert raw signals → entries; track which are truly new
+                const freshEntries: EFSignalEntry[] = [];
+                const freshIds: string[] = [];
+                for (const sig of rawData) {
+                    const eventId = buildEventId(
+                        sig.coinId, sig.signalType,
+                        sig.timeframe ?? activeTf, sig.crossoverTimestamp,
+                    );
+                    freshEntries.push({
+                        entryId: eventId,
+                        coinId: sig.coinId,
+                        symbol: sig.symbol,
+                        name: sig.name,
+                        image: sig.image,
+                        signalType: sig.signalType,
+                        signalName: sig.signalName,
+                        timeframe: sig.timeframe ?? activeTf,
+                        score: sig.score,
+                        entryPrice: sig.price,
+                        detectedAt: Date.now(),
+                        crossoverTimestamp: sig.crossoverTimestamp,
+                        candlesAgo: sig.candlesAgo,
+                        stopLoss: sig.stopLoss,
+                        takeProfit: sig.takeProfit,
+                        volatility: sig.volatility,
+                        volatilityTooltip: sig.volatilityTooltip,
+                        formula: sig.formula,
+                        ema7: sig.ema7,
+                        ema25: sig.ema25,
+                        ema99: sig.ema99,
+                        crossoverStrength: sig.crossoverStrength,
+                        change1h: sig.change1h,
+                        change24h: sig.change24h,
+                        volume24h: sig.volume24h,
+                        marketCap: sig.marketCap,
+                    });
+                    if (!prevSameTfIds.has(eventId)) freshIds.push(eventId);
+                }
+
+                if (freshIds.length > 0) {
+                    console.log(`🆕 [EF] ${freshIds.length} new signal entries added`);
+                    const highlight = new Set(freshIds);
                     setNewIds(highlight);
                     setTimeout(() => setNewIds(new Set()), 8000);
                 }
+
+                // Replace activeTf entries with fresh results; keep other TFs untouched
+                const merged = [...freshEntries, ...otherTfEntries]
+                    .sort((a, b) => b.crossoverTimestamp - a.crossoverTimestamp)
+                    .slice(0, MAX_STORED);
 
                 saveEntries(merged, storageKey);
                 return merged;
@@ -539,18 +649,19 @@ export default function ExchangeFuturesTerminal({
         }
     };
 
-    // ── Auto-refresh every 60 seconds ─────────────────────────────────────────
+    // ── Auto-refresh (selected timeframe) ─────────────────────────────────────
     useEffect(() => {
-        // Use refreshing indicator (not skeleton) so existing cached entries remain visible
-        // on timeframe switch. Skeleton is only shown via the initial useState(true).
         fetchAndMerge(false);
-        const interval = setInterval(() => fetchAndMerge(false), 60_000);
+        const interval = setInterval(() => fetchAndMerge(false), scanInterval);
         return () => clearInterval(interval);
-    }, [timeframe, storageKey]); // eslint-disable-line react-hooks/exhaustive-deps
+    }, [storageKey, timeframe]); // eslint-disable-line react-hooks/exhaustive-deps
+
+    // All-timeframes DB persistence is handled server-side by instrumentation.ts (every 3 min).
+    // No client-side bg scan needed — avoids duplicate Binance API calls.
 
     // ── Filtered + paginated view ──────────────────────────────────────────────
     const filtered = useMemo(() => {
-        // 1. Filter by current timeframe FIRST
+        // 1. Filter by timeframe
         let result = entries.filter(e => e.timeframe === timeframe);
 
         if (!search.trim()) return result;
@@ -599,7 +710,11 @@ export default function ExchangeFuturesTerminal({
                         {["5m", "15m", "30m", "1h", "4h", "1d"].map(tf => (
                             <button
                                 key={tf}
-                                onClick={() => setTimeframe(tf)}
+                                onClick={() => {
+                                    setTimeframe(tf);
+                                    setCurrentPage(1);
+                                    // useEffect [storageKey, timeframe] handles the fetch after state update
+                                }}
                                 className={cn(
                                     "px-3 py-1 text-[11px] font-bold rounded-md transition-all whitespace-nowrap",
                                     timeframe === tf
@@ -622,7 +737,7 @@ export default function ExchangeFuturesTerminal({
                         ) : (
                             <>
                                 <div className="h-2 w-2 rounded-full bg-green-500 animate-pulse" />
-                                <span className="text-[11px] text-muted-foreground font-medium hidden sm:inline">Live · 1m</span>
+                                <span className="text-[11px] text-muted-foreground font-medium hidden sm:inline">Live · {scanInterval >= 60_000 ? `${scanInterval / 60_000}m` : `${scanInterval / 1_000}s`}</span>
                             </>
                         )}
                     </div>
@@ -636,6 +751,113 @@ export default function ExchangeFuturesTerminal({
                     >
                         <RefreshCw size={14} className={cn(refreshing && "animate-spin")} />
                     </Button>
+
+                    {/* Export Dialog */}
+                    <Dialog open={exportOpen} onOpenChange={setExportOpen}>
+                        <DialogTrigger asChild>
+                            <button className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg text-[11px] font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition-colors shadow-sm">
+                                <Download size={12} strokeWidth={2.5} />
+                                Export
+                            </button>
+                        </DialogTrigger>
+                        <DialogContent className="max-w-sm">
+                            <DialogHeader>
+                                <DialogTitle className="text-sm font-bold flex items-center gap-2">
+                                    <Download size={14} /> Export Signals as CSV
+                                </DialogTitle>
+                            </DialogHeader>
+                            <div className="space-y-4 pt-2">
+                                {/* Timeframe filter */}
+                                <div>
+                                    <p className="text-[11px] text-muted-foreground font-semibold uppercase tracking-wide mb-1.5">Timeframe</p>
+                                    <div className="flex flex-wrap gap-1.5">
+                                        {["all", "5m", "15m", "30m", "1h", "4h", "1d"].map(tf => (
+                                            <button
+                                                key={tf}
+                                                onClick={() => setExportTf(tf)}
+                                                className={cn(
+                                                    "px-2.5 py-1 rounded text-[11px] font-bold border transition-all",
+                                                    exportTf === tf
+                                                        ? "bg-primary text-primary-foreground border-primary"
+                                                        : "border-border text-muted-foreground hover:text-foreground"
+                                                )}
+                                            >
+                                                {tf.toUpperCase()}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+
+                                {/* Signal type filter */}
+                                <div>
+                                    <p className="text-[11px] text-muted-foreground font-semibold uppercase tracking-wide mb-1.5">Signal Type</p>
+                                    <div className="flex gap-1.5">
+                                        {["all", "BUY", "SELL"].map(t => (
+                                            <button
+                                                key={t}
+                                                onClick={() => setExportSignalType(t)}
+                                                className={cn(
+                                                    "px-2.5 py-1 rounded text-[11px] font-bold border transition-all",
+                                                    exportSignalType === t
+                                                        ? "bg-primary text-primary-foreground border-primary"
+                                                        : "border-border text-muted-foreground hover:text-foreground"
+                                                )}
+                                            >
+                                                {t}
+                                            </button>
+                                        ))}
+                                    </div>
+                                </div>
+
+                                {/* Min score filter */}
+                                <div>
+                                    <p className="text-[11px] text-muted-foreground font-semibold uppercase tracking-wide mb-1.5">
+                                        Min Score: <span className="text-foreground">{exportMinScore}</span>
+                                    </p>
+                                    <input
+                                        type="range"
+                                        min={70}
+                                        max={100}
+                                        step={1}
+                                        value={exportMinScore}
+                                        onChange={e => setExportMinScore(Number(e.target.value))}
+                                        className="w-full accent-primary"
+                                    />
+                                    <div className="flex justify-between text-[10px] text-muted-foreground mt-0.5">
+                                        <span>70</span><span>85</span><span>100</span>
+                                    </div>
+                                </div>
+
+                                {/* Preview count */}
+                                <p className="text-[11px] text-muted-foreground">
+                                    Matching entries:{" "}
+                                    <span className="text-foreground font-bold">
+                                        {entries.filter(e =>
+                                            (exportTf === "all" || e.timeframe === exportTf) &&
+                                            (exportSignalType === "all" || e.signalType === exportSignalType) &&
+                                            e.score >= exportMinScore
+                                        ).length}
+                                    </span>
+                                </p>
+
+                                {/* Download button */}
+                                <a
+                                    href={`/api/export?${new URLSearchParams({
+                                        ...(exportSource ? { source: exportSource } : {}),
+                                        ...(exportTf !== "all" ? { timeframe: exportTf } : {}),
+                                        ...(exportSignalType !== "all" ? { signalType: exportSignalType } : {}),
+                                        minScore: String(exportMinScore),
+                                    }).toString()}`}
+                                    download
+                                    onClick={() => setExportOpen(false)}
+                                    className="flex items-center justify-center gap-2 w-full h-9 rounded-lg text-[12px] font-semibold bg-primary text-primary-foreground hover:bg-primary/90 transition-colors"
+                                >
+                                    <Download size={13} strokeWidth={2.5} />
+                                    Download CSV
+                                </a>
+                            </div>
+                        </DialogContent>
+                    </Dialog>
                 </div>
             </div>
 
@@ -695,7 +917,9 @@ export default function ExchangeFuturesTerminal({
                                     <TableHead className="text-right text-[10px] font-black uppercase">
                                         <HeaderTip title="Entry Price" tip="Price locked at signal detection. Never changes even when a new signal arrives for the same coin." right />
                                     </TableHead>
-                                    <TableHead className="text-right text-[10px] font-black uppercase">1h %</TableHead>
+                                    <TableHead className="text-right text-[10px] font-black uppercase">
+                                        <HeaderTip title="1h %" tip="Price change vs ~1h ago. For 4h/1d timeframes: change vs previous candle close." right />
+                                    </TableHead>
                                     <TableHead className="text-right text-[10px] font-black uppercase">24h %</TableHead>
                                     <TableHead className="text-right text-[10px] font-black uppercase">Volume</TableHead>
                                     <TableHead className="text-right text-[10px] font-black uppercase">

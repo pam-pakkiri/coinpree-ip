@@ -218,7 +218,7 @@ function HowItWorksModal({ open, onClose }: { open: boolean; onClose: () => void
               </div>
               <div className="rounded-lg border border-border bg-muted/30 p-3 space-y-1.5">
                 <p className="font-bold text-foreground text-[11px]">Order Block (OB)</p>
-                <p>The last opposing candle before the big impulse move away from the sweep. For a LONG: the last bearish candle before the up-move. For a SHORT: the last bullish candle before the down-move. Represents where institutions placed their orders.</p>
+                <p>The last opposing candle before the big impulse move away from the sweep. For a LONG: the last bearish candle before the up-move — entry zone = the candle <strong className="text-foreground">body</strong> (open → close, no wicks). For a SHORT: the last bullish candle before the down-move — entry zone = the candle body (close → open). Represents where institutions placed their orders.</p>
               </div>
               <p className="text-[11px] bg-amber-500/10 border border-amber-500/20 rounded-lg px-3 py-2 text-amber-400 font-medium">
                 FVG+OB setups score highest — double confluence = higher probability
@@ -410,6 +410,9 @@ const ICTSignalRow = memo(({ signal, index }: { signal: ICTSignal; index: number
             <Badge className="font-bold text-[9px] px-1.5 py-0 bg-primary/10 text-primary border-0">
               {signal.setupType}
             </Badge>
+            <span className="text-[9px] font-black text-muted-foreground bg-muted px-1.5 py-0.5 rounded border border-border">
+              {signal.timeframe.toUpperCase()}
+            </span>
           </div>
           <span className="text-[9px] text-muted-foreground font-mono bg-muted/50 px-1.5 py-0.5 rounded" suppressHydrationWarning>
             {sweepTime}
@@ -614,16 +617,18 @@ export default function ICTTerminal({ initialData = [], fetchAction }: ICTTermin
   const [signals, setSignals] = useState<ICTSignal[]>(initialData);
   const [loading, setLoading] = useState(initialData.length === 0);
   const [refreshing, setRefreshing] = useState(false);
-  const [timeframe, setTimeframe] = useState("15m");
+  const [timeframe, setTimeframe] = useState("1h");
   const [search, setSearch] = useState("");
   const [filterType, setFilterType] = useState<"ALL" | "LONG" | "SHORT" | "IN_ZONE">("ALL");
   const [showModal, setShowModal] = useState(false);
 
-  const refresh = async (isFirst = false) => {
+  const refresh = async (isFirst = false, tfOverride?: string) => {
     if (!fetchAction) return;
     try {
       if (isFirst) setLoading(true); else setRefreshing(true);
-      const data = await fetchAction(timeframe);
+      const activeTf = tfOverride !== undefined ? tfOverride : timeframe;
+      // Fetch requested timeframe (action handles "all" by scanning everything)
+      const data = await fetchAction(activeTf);
       if (Array.isArray(data)) setSignals(data);
     } catch (err) {
       console.warn("[ICT] Fetch error:", err);
@@ -633,14 +638,17 @@ export default function ICTTerminal({ initialData = [], fetchAction }: ICTTermin
     }
   };
 
-  // Refetch when timeframe changes
+  // Auto-refresh on fixed interval only
   useEffect(() => {
     refresh(false);
-    const interval = setInterval(() => refresh(false), 60_000);
+    const interval = setInterval(() => refresh(false), 30_000);
     return () => clearInterval(interval);
   }, [timeframe]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  // All-timeframes DB persistence is handled server-side by instrumentation.ts (every 3 min).
+
   const filtered = signals.filter(s => {
+    if (s.timeframe !== timeframe) return false;
     if (filterType === "LONG" && s.signalType !== "LONG") return false;
     if (filterType === "SHORT" && s.signalType !== "SHORT") return false;
     if (filterType === "IN_ZONE" && !s.priceInZone) return false;
@@ -666,12 +674,15 @@ export default function ICTTerminal({ initialData = [], fetchAction }: ICTTermin
           </div>
 
           <div className="flex items-center gap-2 flex-wrap">
-            {/* Timeframe selector */}
+            {/* Timeframe selector — view filter only, no re-fetch */}
             <div className="flex bg-muted rounded-lg p-1 border border-border">
               {["5m", "15m", "30m", "1h", "4h", "1d"].map(tf => (
                 <button
                   key={tf}
-                  onClick={() => setTimeframe(tf)}
+                  onClick={() => {
+                    setTimeframe(tf);
+                    // useEffect [timeframe] handles the fetch after state update
+                  }}
                   className={cn(
                     "px-3 py-1 text-[11px] font-bold rounded-md transition-all whitespace-nowrap",
                     timeframe === tf
@@ -679,7 +690,7 @@ export default function ICTTerminal({ initialData = [], fetchAction }: ICTTermin
                       : "text-muted-foreground hover:text-foreground",
                   )}
                 >
-                  {tf.toUpperCase()}
+                  {tf === "all" ? "ALL" : tf.toUpperCase()}
                 </button>
               ))}
             </div>
@@ -705,7 +716,7 @@ export default function ICTTerminal({ initialData = [], fetchAction }: ICTTermin
               ) : (
                 <>
                   <div className="h-2 w-2 rounded-full bg-green-500 animate-pulse" />
-                  <span className="text-[11px] text-muted-foreground font-medium hidden sm:inline">Live · 1m</span>
+                  <span className="text-[11px] text-muted-foreground font-medium hidden sm:inline">Live · 30s</span>
                 </>
               )}
             </div>
@@ -796,9 +807,11 @@ export default function ICTTerminal({ initialData = [], fetchAction }: ICTTermin
           ) : filtered.length === 0 ? (
             <div className="p-12 text-center">
               <Target size={40} className="mx-auto mb-4 text-muted-foreground/30" />
-              <p className="text-sm font-bold text-muted-foreground">No active ICT setups on {timeframe.toUpperCase()}</p>
+              <p className="text-sm font-bold text-muted-foreground">
+                No active ICT setups{timeframe !== "all" ? ` on ${timeframe.toUpperCase()}` : " across all timeframes"}
+              </p>
               <p className="text-[11px] text-muted-foreground/60 mt-1">
-                Scanner checks for liquidity sweeps + FVG/OB every 60 seconds · Try a different timeframe
+                Scanner checks 75 coins across all 6 timeframes every 30 seconds
               </p>
             </div>
           ) : (

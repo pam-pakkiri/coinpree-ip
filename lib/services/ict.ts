@@ -25,6 +25,18 @@ const PIVOT_PERIOD = 3;          // window each side for pivot high/low detectio
 const EQUAL_THRESHOLD = 0.003;   // 0.3 % — levels this close count as "equal"
 const MIN_RR = 1.5;              // minimum acceptable risk:reward
 
+/** Fetch from Binance Futures — respects 418/429 rate limit responses */
+async function fapiFetch(path: string): Promise<Response> {
+  const url = `${BINANCE_FAPI_BASE}${path}`;
+  const res = await fetch(url, { cache: "no-store" });
+  if (res.status === 418 || res.status === 429) {
+    // IP banned or rate limited
+    throw new Error(`Binance rate limited (${res.status}) — backing off`);
+  }
+  if (!res.ok) throw new Error(`Binance Futures API error ${res.status} for ${path}`);
+  return res;
+}
+
 /** Candles that equal roughly 24 h on each timeframe (used for session H/L) */
 const SESSION_CANDLES: Record<string, number> = {
   "5m":  288,
@@ -109,7 +121,14 @@ export interface ICTSignal {
 // ─── Cache ────────────────────────────────────────────────────────────────────
 
 const ictCache = new Map<string, { data: ICTSignal[]; timestamp: number }>();
-const ICT_CACHE_DURATION = 60_000;
+const ICT_CACHE_DURATION = 2 * 60_000; // 2 min — terminal refreshes every 30s but cache shields Binance
+
+// Shared ticker cache — fetched once per 2-min cycle, shared across timeframes
+let ictTickerCache: {
+  tickers: { symbol: string; quoteVolume: string; priceChangePercent: string }[];
+  timestamp: number;
+} | null = null;
+const ICT_TICKER_CACHE_DURATION = 2 * 60_000;
 
 // ─── Candle parsing ───────────────────────────────────────────────────────────
 
@@ -327,16 +346,20 @@ function findOrderBlock(
     if (direction === "BULLISH") {
       // Bullish OB = last bearish candle before the up-impulse after the sweep
       const isBearish = c.close < c.open;
-      const nextBullish = next.close > c.high * 0.998; // next closes above OB high
+      // Confirmation: next candle closes above the OB body top (open of bearish candle)
+      const nextBullish = next.close > c.open * 0.998;
       if (isBearish && nextBullish) {
-        return { high: c.open, low: c.low }; // body of the bearish candle
+        // OB zone = body of the bearish candle (open=top, close=bottom — no wick)
+        return { high: c.open, low: c.close };
       }
     } else {
       // Bearish OB = last bullish candle before the down-impulse
       const isBullish = c.close > c.open;
-      const nextBearish = next.close < c.low * 1.002; // next closes below OB low
+      // Confirmation: next candle closes below the OB body bottom (open of bullish candle)
+      const nextBearish = next.close < c.open * 1.002;
       if (isBullish && nextBearish) {
-        return { high: c.high, low: c.open }; // body of the bullish candle
+        // OB zone = body of the bullish candle (close=top, open=bottom — no wick)
+        return { high: c.close, low: c.open };
       }
     }
   }
@@ -382,19 +405,26 @@ export async function getICTSignals(timeframe: string = "15m"): Promise<ICTSigna
   // Enrich coin metadata (best-effort)
   try { await fetchTopCoins(); } catch { /* ignore */ }
 
-  // Fetch top USDT perpetuals by 24h volume
-  const tickerRes = await fetch(`${BINANCE_FAPI_BASE}/ticker/24hr`, { cache: "no-store" });
-  if (!tickerRes.ok) return [];
-  const allTickers = await tickerRes.json() as {
-    symbol: string;
-    quoteVolume: string;
-    priceChangePercent: string;
-  }[];
+  // Fetch top USDT perpetuals by 24h volume — shared cache (2-min TTL)
+  if (!ictTickerCache || now - ictTickerCache.timestamp > ICT_TICKER_CACHE_DURATION) {
+    try {
+      const tickerRes = await fapiFetch("/ticker/24hr");
+      const allTickers = await tickerRes.json() as any[];
+      ictTickerCache = { tickers: allTickers, timestamp: now };
+      console.log(`📡 [ICT] Ticker cache refreshed (${allTickers.length} pairs)`);
+    } catch (err) {
+      console.warn("⚠️ [ICT] Ticker fetch failed:", err);
+      if (!ictTickerCache) return []; // first run failed
+      // else use old cache
+    }
+  } else {
+    console.log(`⚡ [ICT] Using cached ticker`);
+  }
 
-  const topPairs = allTickers
+  const topPairs = ictTickerCache.tickers
     .filter(t => t.symbol.endsWith("USDT") && parseFloat(t.quoteVolume) > 10_000_000)
     .sort((a, b) => parseFloat(b.quoteVolume) - parseFloat(a.quoteVolume))
-    .slice(0, 50);
+    .slice(0, 75);
 
   console.log(`🔎 [ICT] Scanning ${topPairs.length} pairs on ${tf}...`);
 
@@ -407,11 +437,9 @@ export async function getICTSignals(timeframe: string = "15m"): Promise<ICTSigna
     const batchResults = await Promise.all(
       batch.map(async pair => {
         try {
-          const res = await fetch(
-            `${BINANCE_FAPI_BASE}/klines?symbol=${pair.symbol}&interval=${tf}&limit=${CANDLE_COUNT}`,
-            { cache: "no-store" },
+          const res = await fapiFetch(
+            `/klines?symbol=${pair.symbol}&interval=${tf}&limit=${CANDLE_COUNT}`
           );
-          if (!res.ok) return null;
 
           const raw: RawKline[] = await res.json();
           if (raw.length < 80) return null;
@@ -555,7 +583,7 @@ export async function getICTSignals(timeframe: string = "15m"): Promise<ICTSigna
 
     results.push(...batchResults);
     if (b + BATCH < topPairs.length) {
-      await new Promise(r => setTimeout(r, 100));
+      await new Promise(r => setTimeout(r, 300));
     }
   }
 

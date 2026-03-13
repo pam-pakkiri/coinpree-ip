@@ -916,7 +916,10 @@ export async function calculateCoingeckoSignals(
 
             if (!ohlcData || ohlcData.length < 120) return null;
 
-            const prices = ohlcData.map(c => c[4]).filter(p => p > 0 && !isNaN(p));
+            // Filter ohlcData rows with invalid close prices — keep both in sync so
+            // alignment.index maps correctly to both prices[] and validOhlc[].
+            const validOhlc = ohlcData.filter(c => c[4] > 0 && !isNaN(c[4]));
+            const prices = validOhlc.map(c => c[4]);
             if (prices.length < 120) return null;
 
             // Calculate three EMA arrays
@@ -930,64 +933,66 @@ export async function calculateCoingeckoSignals(
             const alignment = detectTripleAlignment(ema7Arr, ema25Arr, ema99Arr, lookback);
             if (!alignment.type) return null;
 
-            const currentPrice = prices[prices.length - 1];
+            // Use coin.current_price (from /coins/markets, most recent) for accuracy.
+            // prices[last] is from market_chart which can lag by 60s+.
+            const currentPrice = coin.current_price > 0 ? coin.current_price : prices[prices.length - 1];
             const ema7Val = ema7Arr[ema7Arr.length - 1];
             const ema25Val = ema25Arr[ema25Arr.length - 1];
             const ema99Val = ema99Arr[ema99Arr.length - 1];
 
-            const isPerfectCrossover = alignment.isPerfect;
-
             // USER REQUIREMENT: Filter out any signal that is NOT a perfect crossover
-            if (!isPerfectCrossover) return null;
+            if (!alignment.isPerfect) return null;
 
-            // Signal name based on type
-            let signalName = "";
+            // Signal name
             const freshText = alignment.candlesAgo === 0 ? "(FRESH!)" : `(${alignment.candlesAgo} bar${alignment.candlesAgo > 1 ? "s" : ""} ago)`;
-
-            if (alignment.type === "BUY") {
-              signalName = isPerfectCrossover
-                ? `🔥 PERFECT Bull Align 7-25-99 ${freshText}`
-                : `🟢 Bull Align 7-25-99 ${freshText}`;
-            } else {
-              signalName = isPerfectCrossover
-                ? `🔥 PERFECT Bear Align 99-25-7 ${freshText}`
-                : `🔴 Bear Align 99-25-7 ${freshText}`;
-            }
+            const signalName = alignment.type === "BUY"
+              ? `🔥 PERFECT Bull Align 7-25-99 ${freshText}`
+              : `🔥 PERFECT Bear Align 99-25-7 ${freshText}`;
 
             // Crossover strength as gap between EMA7 and EMA99
             const crossoverStrength = Math.abs(ema7Val - ema99Val) / ema99Val * 100;
 
-            // Score calculation
-            let score = 50;
-            if (isPerfectCrossover) score += 50; // Massively boost perfect crossovers to 100
+            // Score (70–100)
+            // Base 70 = minimum for a perfect crossover.
+            // Bonuses differentiate signal quality up to 100.
+            let score = 70;
 
-            if (alignment.candlesAgo === 0) score += 30;
-            else if (alignment.candlesAgo === 1) score += 20;
-            else if (alignment.candlesAgo <= 3) score += 10;
+            // Freshness (+0 to +15)
+            if (alignment.candlesAgo === 0) score += 15;
+            else if (alignment.candlesAgo === 1) score += 10;
+            else if (alignment.candlesAgo <= 3) score += 5;
 
+            // Momentum confirmation (+5)
             const change24h = coin.price_change_percentage_24h_in_currency || 0;
-            if ((alignment.type === "BUY" && change24h > 0) || (alignment.type === "SELL" && change24h < 0)) score += 10;
+            if ((alignment.type === "BUY" && change24h > 0) || (alignment.type === "SELL" && change24h < 0)) score += 5;
 
-            // EMA25 as "middle confirmation" - tighter spread = stronger signal
+            // EMA25 middle confirmation — tighter spread = stronger signal (+3)
             const ema25Gap = Math.abs(ema25Val - (ema7Val + ema99Val) / 2) / ema99Val * 100;
-            if (ema25Gap < 1) score += 5;
+            if (ema25Gap < 1) score += 3;
 
-            if (crossoverStrength > 0.5) score += 3;
-            if (crossoverStrength > 1.5) score += 3;
-            if (crossoverStrength > 3.0) score += 4;
+            // Crossover strength (+0 to +7)
+            if (crossoverStrength > 0.5) score += 2;
+            if (crossoverStrength > 1.5) score += 2;
+            if (crossoverStrength > 3.0) score += 3;
 
-            if (coin.total_volume > 100_000_000) score += 3;
-            if (coin.total_volume > 500_000_000) score += 3;
-            if (coin.total_volume > 1_000_000_000) score += 4;
+            // Volume tier (+0 to +5)
+            if (coin.total_volume > 100_000_000) score += 1;
+            if (coin.total_volume > 500_000_000) score += 2;
+            if (coin.total_volume > 1_000_000_000) score += 2;
 
-            if (coin.market_cap_rank && coin.market_cap_rank <= 50) score += 5;
-            else if (coin.market_cap_rank && coin.market_cap_rank <= 100) score += 3;
+            // Market cap rank (+0 to +5)
+            if (coin.market_cap_rank && coin.market_cap_rank <= 50) score += 3;
+            else if (coin.market_cap_rank && coin.market_cap_rank <= 100) score += 2;
 
             score = Math.max(0, Math.min(100, Math.round(score)));
 
-            const entryPrice = currentPrice;
-            const stopLoss = alignment.type === "BUY" ? currentPrice * 0.95 : currentPrice * 1.05;
-            const takeProfit = alignment.type === "BUY" ? currentPrice * 1.10 : currentPrice * 0.90;
+            // Use the CROSSOVER candle's price — not the live coin.current_price.
+            // prices[] and validOhlc[] are filtered in sync, so prices[alignment.index]
+            // is the exact close at the crossover bar.
+            const crossoverPrice = prices[alignment.index] ?? currentPrice;
+            const entryPrice = crossoverPrice;
+            const stopLoss = alignment.type === "BUY" ? crossoverPrice * 0.95 : crossoverPrice * 1.05;
+            const takeProfit = alignment.type === "BUY" ? crossoverPrice * 1.10 : crossoverPrice * 0.90;
 
             // Volatility score
             let dailyData: number[][] | null = null;
@@ -997,8 +1002,9 @@ export async function calculateCoingeckoSignals(
             } catch (_) { }
             const volData = calculateVolatilityScore(dailyData, currentPrice, coin.total_volume, change24h);
 
-            // Crossover timestamp: when alignment first appeared
-            const crossoverTimestamp = ohlcData[Math.max(0, alignment.index)][0] || now;
+            // Crossover timestamp: use the data point's own timestamp from validOhlc.
+            // validOhlc is filtered in sync with prices[], so alignment.index maps correctly.
+            const crossoverTimestamp = validOhlc[Math.max(0, alignment.index)]?.[0] || now;
 
             const formula = `EMA7=${ema7Val.toFixed(4)} | EMA25=${ema25Val.toFixed(4)} | EMA99=${ema99Val.toFixed(4)} | Strategy: 7-25-99 | CoinGecko`;
 
@@ -1011,7 +1017,7 @@ export async function calculateCoingeckoSignals(
               signalName,
               timeframe,
               score,
-              price: currentPrice,
+              price: crossoverPrice,
               currentPrice,
               change1h: coin.price_change_percentage_1h_in_currency || 0,
               change24h,
